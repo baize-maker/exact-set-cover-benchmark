@@ -1,6 +1,32 @@
 import os
 import sys
 sys.setrecursionlimit(10000)
+BITS=[1<<_i for _i in range(64)]
+CHUNK_POS=[]
+for _c in range(7):
+    CHUNK_POS.append([tuple(_c*6+_j for _j in range(6) if (_i>>_j)&1) for _i in range(64)])
+SCALE=2520
+PACK=1
+CACHE=0
+ROUNDS=1
+CANDORD="slack"
+SECOND=0
+MG_MAP=0
+GATE_PC=0
+DEEP_NONE=0
+ASC_MG_MAX=99
+BLOCKED=1
+SECOND_PC=0
+CHUNK=6
+TIE_REV=0
+BRANCH_MG=0
+PE_FIRST=0
+BLOCKED_INIT=1
+MG_SORT=0
+BUCKET=0
+FINDVALS=0
+BI_INDEX=0
+EARLYCOVER=1
 
 
 def solve_one(U, masks):
@@ -73,19 +99,15 @@ def solve_one(U, masks):
     # Renumber elements by degree (fewest covering sets first), so the
     # branching element is the lowest set bit of the remaining mask.
     degree = [0] * U
-    for m in sets:
-        mm = m
-        while mm:
-            b = mm & -mm
-            degree[b.bit_length() - 1] += 1
-            mm ^= b
     _sums = [0] * U
     for m in sets:
         mm = m
         _sz = m.bit_count()
         while mm:
             b = mm & -mm
-            _sums[b.bit_length() - 1] += _sz
+            _e = b.bit_length() - 1
+            degree[_e] += 1
+            _sums[_e] += _sz
             mm ^= b
     order = sorted(range(U), key=lambda e: (degree[e], -_sums[e]))
     remap = [0] * U
@@ -160,62 +182,198 @@ def solve_one(U, masks):
     # (one byte per set), so a node's gains cost a few big-int adds.
     nsets = len(sets)
     expanded = [0] * U
+    set_elems = []
     for si, m in enumerate(sets):
         bit = 1 << (8 * si)
+        el = []
         mm = m
         while mm:
             b = mm & -mm
-            expanded[b.bit_length() - 1] |= bit
+            _e = b.bit_length() - 1
+            el.append(_e)
+            expanded[_e] |= bit
             mm ^= b
+        set_elems.append(el)
     gain_tables = []
-    for chunk in range((U + 5) // 6):
-        table = [0] * 64
-        for i in range(1, 64):
+    for chunk in range((U + CHUNK - 1) // CHUNK):
+        table = [0] * (1 << CHUNK)
+        for i in range(1, 1 << CHUNK):
             low = i & -i
-            e = chunk * 6 + low.bit_length() - 1
+            e = chunk * CHUNK + low.bit_length() - 1
             table[i] = table[i ^ low] + (expanded[e] if e < U else 0)
         gain_tables.append(table)
 
     # Iterative deepening: try to cover with lb, lb+1, ... sets.
     # The greedy cover caps the search: if every smaller k fails,
     # the greedy count is optimal.
-    failed = {}  # rem -> largest k proven impossible
+    failed = {}
+    _inv840 = [0] + [SCALE // v for v in range(1, 65)]
+    _cache = {}
 
-    def can(rem, k):
+    def can(rem, k, _sets=sets, _es=elem_sets, _se=set_elems, _block=block, _gt=gain_tables, _inv=_inv840, _failed=failed, _nsets=nsets, _mss=max_set_size, _U=U):
         if not rem:
             return True
         if k == 0:
             return False
-        prev = failed.get(rem)
+        prev = _failed.get(rem)
         if prev is not None and prev >= k:
             return False
         pc = rem.bit_count()
-        if -(-pc // max_set_size) > k or packing_lb(rem, k + 1) > k:
-            failed[rem] = k if prev is None else max(k, prev)
+        if -(-pc // _mss) > k:
+            _failed[rem] = k if prev is None or k > prev else prev
             return False
-        # Per-set gains on rem, packed one byte per set.
         acc = 0
         r = rem
-        for table in gain_tables:
-            acc += table[r & 63]
-            r >>= 6
-        gains = acc.to_bytes(nsets, "little")
-        # Even the k largest gains must be able to cover rem; the
-        # max-gain check usually decides, exact top-k only if close.
-        _mg = max(gains)
-        if k * _mg < pc or (k * _mg < pc + 2 and
-                sum(sorted(gains, reverse=True)[:k]) < pc):
-            failed[rem] = k if prev is None else max(k, prev)
-            return False
-        # Branch on the uncovered element with fewest covering sets
-        # (the lowest set bit after renumbering); one of those sets
-        # must be in the cover. Drop candidates dominated on rem.
-        e = (rem & -rem).bit_length() - 1
-        cands = sorted(elem_sets[e], key=gains.__getitem__, reverse=True)
+        for table in _gt:
+            acc += table[r & ((1 << CHUNK) - 1)]
+            r >>= CHUNK
+        gains = acc.to_bytes(_nsets, "little")
+        _klim = k * SCALE
+        _wsum = None
+        _loads = None
+        _wsum2 = None
+        _loads2 = None
+        if pc >= GATE_PC or not DEEP_NONE:
+            _elems = []
+            _r = rem
+            for _tab in CHUNK_POS:
+                _elems.extend(_tab[_r & 63])
+                _r >>= 6
+            _mg = [0] * _U
+            _maxgain = max(gains)
+            if EARLYCOVER and _maxgain == pc:
+                return True
+            if MG_SORT:
+                _unassigned = rem
+                for _pos in sorted(range(_nsets), key=gains.__getitem__, reverse=True):
+                    if not _unassigned:
+                        break
+                    _v = gains[_pos]
+                    if not _v:
+                        break
+                    for _e in _se[_pos]:
+                        if _unassigned & BITS[_e]:
+                            _mg[_e] = _v
+                    _unassigned &= ~_sets[_pos]
+            elif MG_MAP:
+                _gget = gains.__getitem__
+                for _e in _elems:
+                    _mg[_e] = max(map(_gget, _es[_e]))
+            else:
+                _unassigned = rem
+                _v = _maxgain
+                _vals = sorted(set(gains), reverse=True) if FINDVALS else None
+                _vi = 0
+                while _unassigned and _v:
+                    _pos = gains.find(_v)
+                    while _pos >= 0 and _unassigned:
+                        for _e in _se[_pos]:
+                            if _unassigned & BITS[_e]:
+                                _mg[_e] = _v
+                        _unassigned &= ~_sets[_pos]
+                        _pos = gains.find(_v, _pos + 1)
+                    _v -= 1
+            if BUCKET:
+                _buckets = [[] for _ in range(_maxgain + 1)]
+                for _e in _elems:
+                    _buckets[_mg[_e]].append(_e)
+                _order = []
+                for _b in _buckets:
+                    _order.extend(_b)
+            elif TIE_REV:
+                _order = sorted(_elems[::-1], key=_mg.__getitem__)
+            else:
+                _order = sorted(_elems, key=_mg.__getitem__)
+            if PACK:
+                _pe_len = 0
+                _pe_mg = 0
+                _pe = [] if PE_FIRST else None
+                _pr = rem
+                for _e in _order:
+                    if _pe_len > k:
+                        break
+                    if _pr & BITS[_e]:
+                        _pe_len += 1
+                        _pe_mg += _mg[_e]
+                        if PE_FIRST:
+                            _pe.append(_e)
+                        _pr &= ~_block[_e]
+                if _pe_len > k or _pe_mg + (k - _pe_len) * _maxgain < pc:
+                    _failed[rem] = k if prev is None or k > prev else prev
+                    return False
+            _loads = [0] * _nsets
+            _wsum = 0
+            for _e in _elems:
+                _we = _inv[_mg[_e]]
+                _wsum += _we
+                for _si in _es[_e]:
+                    _loads[_si] += _we
+            if _wsum > _klim:
+                _failed[rem] = k if prev is None or k > prev else prev
+                return False
+            if PE_FIRST and PACK:
+                _peset = set(_pe)
+                _order = _pe + [_e for _e in _order if _e not in _peset]
+            if pc >= GATE_PC:
+                _blocked = [0] * _U if BLOCKED else None
+                if BLOCKED_INIT and BI_INDEX:
+                    _si = -1
+                    while True:
+                        try:
+                            _si = _loads.index(SCALE, _si + 1)
+                        except ValueError:
+                            break
+                        for _x in _se[_si]:
+                            _blocked[_x] = 1
+                elif BLOCKED_INIT:
+                    for _si in range(_nsets):
+                        if _loads[_si] == SCALE:
+                            for _x in _se[_si]:
+                                _blocked[_x] = 1
+                for _e in _order:
+                    if _mg[_e] > ASC_MG_MAX:
+                        break
+                    if BLOCKED and _blocked[_e]:
+                        continue
+                    _delta = SCALE - max(map(_loads.__getitem__, _es[_e]))
+                    if _delta > 0:
+                        _wsum += _delta
+                        if _wsum > _klim:
+                            _failed[rem] = k if prev is None or k > prev else prev
+                            return False
+                        for _si in _es[_e]:
+                            _loads[_si] += _delta
+                            if BLOCKED and _loads[_si] == SCALE:
+                                for _x in _se[_si]:
+                                    _blocked[_x] = 1
+                if SECOND_PC and pc >= SECOND_PC:
+                    _loads2 = [0] * _nsets
+                    _wsum2 = 0
+                    for _e in _elems:
+                        _we = _inv[_mg[_e]]
+                        _wsum2 += _we
+                        for _si in _es[_e]:
+                            _loads2[_si] += _we
+                    for _e in _elems:
+                        _delta = SCALE - max(map(_loads2.__getitem__, _es[_e]))
+                        if _delta > 0:
+                            _wsum2 += _delta
+                            if _wsum2 > _klim:
+                                _failed[rem] = k if prev is None or k > prev else prev
+                                return False
+                            for _si in _es[_e]:
+                                _loads2[_si] += _delta
+        e = _order[0] if BRANCH_MG else (rem & -rem).bit_length() - 1
+        if CANDORD == "slack" and _loads is not None:
+            cands = sorted(_es[e], key=_loads.__getitem__, reverse=True)
+        elif CANDORD == "none":
+            cands = _es[e]
+        else:
+            cands = sorted(_es[e], key=gains.__getitem__, reverse=True)
         keep = []
         keepg = []
         for si in cands:
-            g = sets[si] & rem
+            g = _sets[si] & rem
             for kg in keepg:
                 if g | kg == kg:
                     break
@@ -223,9 +381,13 @@ def solve_one(U, masks):
                 keep.append(si)
                 keepg.append(g)
         for si in keep:
-            if can(rem & ~sets[si], k - 1):
+            if _loads is not None and _wsum + SCALE - _loads[si] > _klim:
+                continue
+            if _loads2 is not None and _wsum2 + SCALE - _loads2[si] > _klim:
+                continue
+            if can(rem & ~_sets[si], k - 1):
                 return True
-        failed[rem] = k if prev is None else max(k, prev)
+        _failed[rem] = k if prev is None or k > prev else prev
         return False
 
     for k in range(lb, best):
