@@ -12,6 +12,9 @@ the grader, or standard input locally) and writes, for each instance, the
 fewest subsets needed to cover the universe, or `-1` if impossible.
 
 Method: bitmask subsets, dominated-set removal, connected-component
-decomposition, a greedy upper bound, then iterative-deepening search from a
-lower bound (packing bound and largest-gains bound), branching on the
-uncovered element with the fewest covering sets, with memoised failures.
+decomposition, elements renumbered by degree, a greedy upper bound, then
+iterative-deepening search from a lower bound (packing bound and
+largest-gains bound, the gains computed for all sets at once with packed
+byte-vector tables), branching on the uncovered element with the fewest
+covering sets, dropping candidates dominated on the remaining elements,
+with memoised failures.

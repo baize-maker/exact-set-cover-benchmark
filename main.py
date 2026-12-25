@@ -79,71 +79,98 @@ def solve_one(U, masks):
             total += r
         return total
 
-    # Sets covering each element; degree is static during search because
-    # a used set covers none of the still-uncovered elements.
-    elem_sets = [[] for _ in range(U)]
+    # Renumber elements by degree (fewest covering sets first), so the
+    # branching element is the lowest set bit of the remaining mask.
+    degree = [0] * U
     for m in sets:
         mm = m
         while mm:
             b = mm & -mm
-            elem_sets[b.bit_length() - 1].append(m)
+            degree[b.bit_length() - 1] += 1
+            mm ^= b
+    order = sorted(range(U), key=lambda e: degree[e])
+    remap = [0] * U
+    for new_e, old_e in enumerate(order):
+        remap[old_e] = new_e
+    sets = [sum(1 << remap[e] for e in range(U) if (m >> e) & 1)
+            for m in sets]
+
+    # Sets (by index) covering each element.
+    elem_sets = [[] for _ in range(U)]
+    for si, m in enumerate(sets):
+        mm = m
+        while mm:
+            b = mm & -mm
+            elem_sets[b.bit_length() - 1].append(si)
             mm ^= b
 
-    # Essential sets (element covered by one set) are forced inside the
-    # search via degree-1 branching.
-
-    # block[e] = union of sets containing e, for the packing lower bound:
-    # greedily pick elements no two of which share a set -> each needs
-    # a distinct set in any cover.
+    # block[e] = union of sets containing e, for the packing lower
+    # bound: greedily pick elements no two of which share a set; each
+    # needs a distinct set in any cover.
     block = [0] * U
     for e in range(U):
         u = 0
-        for m in elem_sets[e]:
-            u |= m
+        for si in elem_sets[e]:
+            u |= sets[si]
         block[e] = u
-    # Branch on the uncovered element with fewest covering sets.
-    branch_order = sorted(range(U), key=lambda e: len(elem_sets[e]))
-    # For packing, prefer elements whose block is small.
-    pack_order = sorted(range(U), key=lambda e: block[e].bit_count())
     max_set_size = max(m.bit_count() for m in sets)
 
     # Greedy upper bound.
     uncovered = full
     best = 0
     while uncovered:
-        bg = 0
-        bm = 0
-        for m in sets:
-            g = (m & uncovered).bit_count()
-            if g > bg:
-                bg = g
-                bm = m
+        bm = max(sets, key=lambda m: (m & uncovered).bit_count())
         uncovered &= ~bm
         best += 1
 
     def packing_lb(rem, limit):
         cnt = 0
         while rem:
-            for e in pack_order:
-                if (rem >> e) & 1:
-                    cnt += 1
-                    if cnt >= limit:
-                        return cnt
-                    rem &= ~block[e]
-                    break
+            e = (rem & -rem).bit_length() - 1
+            cnt += 1
+            if cnt >= limit:
+                return cnt
+            rem &= ~block[e]
         return cnt
 
-    # If greedy already meets a lower bound, done.
+    # Lower bounds at the root: size, largest sets, packing.
     lb = -(-U // max_set_size)
+    sizes = sorted((m.bit_count() for m in sets), reverse=True)
+    covered = 0
+    for i, s in enumerate(sizes):
+        covered += s
+        if covered >= U:
+            lb = max(lb, i + 1)
+            break
     if lb < best:
         lb = max(lb, packing_lb(full, best))
     if lb >= best:
         return best
 
+    # SWAR gain tables: for each byte chunk of the universe, a table
+    # mapping the chunk's bits to a packed vector of per-set gains
+    # (one byte per set), so a node's gains cost a few big-int adds.
+    nsets = len(sets)
+    expanded = [0] * U
+    for si, m in enumerate(sets):
+        bit = 1 << (8 * si)
+        mm = m
+        while mm:
+            b = mm & -mm
+            expanded[b.bit_length() - 1] |= bit
+            mm ^= b
+    gain_tables = []
+    for chunk in range((U + 7) // 8):
+        table = [0] * 256
+        for i in range(1, 256):
+            low = i & -i
+            e = chunk * 8 + low.bit_length() - 1
+            table[i] = table[i ^ low] + (expanded[e] if e < U else 0)
+        gain_tables.append(table)
+
     # Iterative deepening: try to cover with lb, lb+1, ... sets.
     # The greedy cover caps the search: if every smaller k fails,
     # the greedy count is optimal.
-    from heapq import nlargest
     failed = {}  # rem -> largest k proven impossible
 
     def can(rem, k):
@@ -151,29 +178,38 @@ def solve_one(U, masks):
             return True
         if k == 0:
             return False
-        if k == 1:
-            return any(rem | m == m for m in sets)
         prev = failed.get(rem)
         if prev is not None and prev >= k:
             return False
         pc = rem.bit_count()
         if -(-pc // max_set_size) > k or packing_lb(rem, k + 1) > k:
-            failed[rem] = max(k, prev or 0)
+            failed[rem] = k if prev is None else max(k, prev)
             return False
+        # Per-set gains on rem, packed one byte per set.
+        acc = 0
+        r = rem
+        for table in gain_tables:
+            acc += table[r & 255]
+            r >>= 8
+        gains = acc.to_bytes(nsets, "little")
         # Even the k largest gains must be able to cover rem.
-        if sum(nlargest(k, ((m & rem).bit_count() for m in sets))) < pc:
-            failed[rem] = max(k, prev or 0)
+        if sum(sorted(gains, reverse=True)[:k]) < pc:
+            failed[rem] = k if prev is None else max(k, prev)
             return False
-        # Branch on the uncovered element with fewest covering sets;
-        # one of those sets must be in the cover.
-        for e in branch_order:
-            if (rem >> e) & 1:
-                cands = elem_sets[e]
-                break
-        for m in sorted(cands, key=lambda m: -(m & rem).bit_count()):
-            if can(rem & ~m, k - 1):
+        # Branch on the uncovered element with fewest covering sets
+        # (the lowest set bit after renumbering); one of those sets
+        # must be in the cover. Drop candidates dominated on rem.
+        e = (rem & -rem).bit_length() - 1
+        cands = sorted(elem_sets[e], key=lambda si: -gains[si])
+        keep = []
+        for si in cands:
+            g = sets[si] & rem
+            if not any(g | kg == kg for kg, _ in keep):
+                keep.append((g, si))
+        for _, si in keep:
+            if can(rem & ~sets[si], k - 1):
                 return True
-        failed[rem] = max(k, prev or 0)
+        failed[rem] = k if prev is None else max(k, prev)
         return False
 
     for k in range(lb, best):
